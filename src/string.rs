@@ -12,6 +12,9 @@ const REFERENCE_SPEED: f32 = 0.14;
 const JUNCTION_CENTS: f32 = 2.8;
 const JUNCTION_SLOPE: f32 = 0.0055;
 const BOW_CHANGE_TIME: f32 = 0.012;
+// the hair leaves the string before the bow stops, so a lifted string rings on
+const LIFT_SHARE: f32 = 0.3;
+const LIFTED: f32 = 0.25;
 const ACCENT_TIME: f32 = 0.07;
 const SCOOP_TIME: f32 = 0.09;
 const SCOOP_RANGE: f32 = 3.0;
@@ -33,6 +36,8 @@ const BOW_NOISE: f32 = 0.1;
 const ATTACK_NOISE: f32 = 4.0;
 // rosin noise of the slipping hair, pitch synchronous like the slip itself
 const BOW_HISS: f32 = 2.2;
+// the rosin noise runs through the string's own bridge loss, so Brightness darkens it with the tone
+const HISS_POLES: usize = 2;
 const HAND_TIME: f32 = 0.12;
 const HAND_HOLD: f32 = 0.22;
 const HAND_SPEED: f32 = 0.06;
@@ -134,6 +139,7 @@ pub struct Voice {
     noise_state: f32,
     hair_state: f32,
     tone_state: f32,
+    hiss_state: [f32; HISS_POLES],
     wander: [(f32, f32); WANDERS],
     wander_clock: f32,
     age: f32,
@@ -159,6 +165,7 @@ pub struct Voice {
     allpass: [(f32, f32); STAGES],
     dispersion: f32,
     dispersion_for: f32,
+    dispersion_stiffness: f32,
     bridge_coefficient: f32,
     finger_coefficient: f32,
     fingered: bool,
@@ -198,6 +205,7 @@ impl Voice {
         self.allpass = [(0.0, 0.0); STAGES];
         self.hair_state = 0.0;
         self.tone_state = 0.0;
+        self.hiss_state = [0.0; HISS_POLES];
         self.wander = [(0.0, 0.0); WANDERS];
         self.wander_clock = 0.0;
         self.pluck_left = 0;
@@ -270,7 +278,7 @@ impl Voice {
         self.gate = false;
         self.contact_target = 0.0;
         self.speed_target = 0.0;
-        self.contact_follow = follow(settings.release * 0.7, self.sample_rate);
+        self.contact_follow = follow(settings.release * LIFT_SHARE, self.sample_rate);
         self.speed_follow = follow(settings.release, self.sample_rate);
     }
 
@@ -312,10 +320,12 @@ impl Voice {
         self.fingered = (self.pitch - self.open).abs() > 0.3;
         self.finger_coefficient = 1.0 - 0.7 * settings.finger;
         let base_frequency = hertz(self.target, settings.base).clamp(20.0, 0.4 * sample_rate);
-        if jump || (base_frequency - self.dispersion_for).abs() > 0.02 * base_frequency {
-            let stiffness = 6.0e-5 * settings.stiffness * settings.stiffness * material.2 * powf(frequency / 196.0, 0.5) * 4.0;
+        let stiffness = 6.0e-5 * settings.stiffness * settings.stiffness * material.2 * powf(base_frequency / 196.0, 0.5) * 4.0;
+        if jump || (base_frequency - self.dispersion_for).abs() > 0.02 * base_frequency
+            || (stiffness - self.dispersion_stiffness).abs() > 0.02 * self.dispersion_stiffness.max(1.0e-7) {
             self.dispersion = dispersion(stiffness, base_frequency, sample_rate);
             self.dispersion_for = base_frequency;
+            self.dispersion_stiffness = stiffness;
         }
         let omega = 2.0 * PI * frequency / sample_rate;
         let finger_delay = if self.fingered {one_pole_delay(self.finger_coefficient, omega)} else {0.0};
@@ -335,7 +345,7 @@ impl Voice {
             self.neck_step = (neck - self.neck_delay) / CONTROL as f32;
             self.bridge_step = (bridge - self.bridge_delay) / CONTROL as f32;
         }
-        let ring = if !self.gate && self.contact < 0.05 {
+        let ring = if !self.gate && self.contact < LIFTED {
             let seconds = 0.05 * powf(60.0, settings.ring);
             if self.fingered {seconds} else {seconds * OPEN_RING}
         } else {
@@ -436,6 +446,10 @@ impl Voice {
             }
             self.neck.push(bridge_reflection + injected);
             self.bridge.push(nut_reflection + injected);
+            for state in &mut self.hiss_state {
+                *state += self.bridge_coefficient * (hiss - *state);
+                hiss = *state;
+            }
             let heard = bridge_in + hiss;
             self.tone_state += TONE_POLE * (heard - self.tone_state);
             let value = (heard + tilt * (heard - self.tone_state)) * output_gain;
@@ -462,6 +476,7 @@ pub struct Sympathetic {
     loss: f32,
     coefficient: f32,
     pitch: f32,
+    base: f32,
     sample_rate: f32
 }
 
@@ -479,10 +494,11 @@ impl Sympathetic {
     }
 
     pub fn tune(&mut self, pitch: f32, base: f32) {
-        if pitch == self.pitch {
+        if pitch == self.pitch && base == self.base {
             return;
         }
         self.pitch = pitch;
+        self.base = base;
         let frequency = hertz(pitch, base).clamp(20.0, 0.4 * self.sample_rate);
         self.coefficient = 0.55;
         let omega = 2.0 * PI * frequency / self.sample_rate;
